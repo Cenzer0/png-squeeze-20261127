@@ -236,23 +236,45 @@ function samplesOf(rgba, ct) {
 function paletteForm(rgba, colours, order) {
   const lum = (c) => 299 * c.rgba[0] + 587 * c.rgba[1] + 114 * c.rgba[2];
   const firstSeen = new Map(colours.map((c, i) => [c.word, i]));
-  const entries = [...colours].sort((x, y) => {
-    const ta = x.rgba[3] === 255 ? 1 : 0;
-    const tb = y.rgba[3] === 255 ? 1 : 0;
-    if (ta !== tb) return ta - tb;
-    if (ta === 0 && x.rgba[3] !== y.rgba[3]) return x.rgba[3] - y.rgba[3];
-    if (order === 'luminance') return lum(x) - lum(y) || x.word - y.word;
-    if (order === 'first') return firstSeen.get(x.word) - firstSeen.get(y.word);
-    if (order === 'rgb') {
-      return (
-        x.rgba[0] - y.rgba[0] ||
-        x.rgba[1] - y.rgba[1] ||
-        x.rgba[2] - y.rgba[2] ||
-        x.word - y.word
-      );
+  let entries;
+  if (order === 'greedy') {
+    // Transparent entries first (short tRNS), then the opaque colours in a
+    // greedy nearest-neighbour walk, so neighbouring indices hold near colours
+    // and the index stream compresses better.
+    const transparent = colours.filter((c) => c.rgba[3] !== 255).sort((x, y) => x.rgba[3] - y.rgba[3] || x.word - y.word);
+    const opaque = colours.filter((c) => c.rgba[3] === 255);
+    const dist2 = (a, b) => {
+      const dr = a.rgba[0] - b.rgba[0];
+      const dg = a.rgba[1] - b.rgba[1];
+      const db = a.rgba[2] - b.rgba[2];
+      return 3 * dr * dr + 6 * dg * dg + db * db;
+    };
+    const walk = [];
+    let rest = [...opaque].sort((x, y) => y.count - x.count || x.word - y.word);
+    while (rest.length > 0) {
+      const cur = walk.length === 0 ? rest.shift() : rest.splice(findNearest(rest, walk[walk.length - 1], dist2), 1)[0];
+      walk.push(cur);
     }
-    return y.count - x.count || x.word - y.word;
-  });
+    entries = [...transparent, ...walk];
+  } else {
+    entries = [...colours].sort((x, y) => {
+      const ta = x.rgba[3] === 255 ? 1 : 0;
+      const tb = y.rgba[3] === 255 ? 1 : 0;
+      if (ta !== tb) return ta - tb;
+      if (ta === 0 && x.rgba[3] !== y.rgba[3]) return x.rgba[3] - y.rgba[3];
+      if (order === 'luminance') return lum(x) - lum(y) || x.word - y.word;
+      if (order === 'first') return firstSeen.get(x.word) - firstSeen.get(y.word);
+      if (order === 'rgb') {
+        return (
+          x.rgba[0] - y.rgba[0] ||
+          x.rgba[1] - y.rgba[1] ||
+          x.rgba[2] - y.rgba[2] ||
+          x.word - y.word
+        );
+      }
+      return y.count - x.count || x.word - y.word;
+    });
+  }
   const index = new Map(entries.map((c, i) => [c.word, i]));
   const plte = new Uint8Array(entries.length * 3);
   let transparent = 0;
@@ -270,11 +292,24 @@ function paletteForm(rgba, colours, order) {
   return { plte, trns, indices };
 }
 
+function findNearest(rest, cur, dist2) {
+  let best = 0;
+  let bestD = Infinity;
+  for (let i = 0; i < rest.length; i++) {
+    const d = dist2(cur, rest[i]);
+    if (d < bestD) {
+      bestD = d;
+      best = i;
+    }
+  }
+  return best;
+}
+
 function formsOf(rgba) {
   const { opaque, grey, colours } = analyse(rgba);
   const forms = [];
   if (colours !== null) {
-    for (const order of ['count', 'luminance', 'first', 'rgb']) {
+    for (const order of ['count', 'luminance', 'first', 'rgb', 'greedy']) {
       const p = paletteForm(rgba, colours, order);
       forms.push({ colourType: 3, bpp: 1, samples: p.indices, plte: p.plte, trns: p.trns });
     }
@@ -340,7 +375,7 @@ function pairsOf(row, seen, stamp) {
 }
 
 const BRUTE_CONTEXT = 32768;
-const BRUTE_LEVEL = 4;
+const BRUTE_LEVEL = 6;
 
 /**
  * Filtered raw data of `samples` under `choice`: a fixed type, 'minsum',
